@@ -1,9 +1,13 @@
-// Agent Chat -- phone side.
+// Dictation Station -- phone side.
 //
 // Finds installed agent plugins (anything with a send_to_agent action), keeps the
 // watch told which one is active, what it can do and which sessions it has, and
 // relays dictated messages to it with Pebble.invokeAction. For plugins with a
 // read action it also polls for the agent's reply and forwards that.
+//
+// Notes and task plugins (create_note / create_reminder) sit in the same list.
+// For those the "sessions" are where the dictation is saved: a note, or a task
+// in one of the plugin's lists.
 //
 // Plugins never get retried sends: they return a receipt, and a timeout may
 // still have delivered (the plugins' own contracts forbid automatic retries).
@@ -11,7 +15,7 @@
 var A = require('./agents');
 
 var CMD = { HELLO: 1, SEND: 2, SELECT_AGENT: 3, SELECT_SESSION: 4, READ: 5, REFRESH: 6 };
-var CAP = { SESSIONS: 1, READ: 2 };
+var CAP = { SESSIONS: 1, READ: 2, NOTES: 4 };
 var DELIVERY = { NONE: 0, SENDING: 1, SENT: 2, FAILED: 3, WAITING: 4, REPLIED: 5 };
 
 var ACTION_TIMEOUT_MS = 25000;
@@ -29,6 +33,10 @@ var state = {
   sessionIndex: 0,
   chatsSub: null,
   configuredSub: null,
+  noteDest: null,     // notes apps: parsed notes/destination
+  lists: [],          // notes apps: parsed reminders/list
+  destSub: null,
+  listsSub: null,
   pollToken: 0,
   follow: null,       // { known: {id: true}, until } after sending to a "new chat"
 };
@@ -84,7 +92,7 @@ function statusText() {
     return 'Agent plugins need the latest Pebble app with Settings > Plugins on.';
   }
   if (!state.agents.length) {
-    return 'No agent plugins. Install Claude or ChatGPT in the Pebble app and turn on Settings > Plugins.';
+    return 'No agent or notes plugins. Install one in the Pebble app and turn on Settings > Plugins.';
   }
   if (state.configured.configured === false) {
     return 'Set up ' + state.active.name + ': open its settings in the Pebble app.';
@@ -95,6 +103,9 @@ function statusText() {
 function caps() {
   var agent = state.active;
   if (!agent) return 0;
+  if (agent.kind === 'notes') {
+    return CAP.NOTES | (state.sessions.length > 1 ? CAP.SESSIONS : 0);
+  }
   return (agent.hasChats ? CAP.SESSIONS : 0) | (agent.readAction ? CAP.READ : 0);
 }
 
@@ -137,7 +148,9 @@ function rebuildSessions() {
     state.sessionIndex = 0;
     return;
   }
-  state.sessions = A.buildSessions(agent, state.chats, state.configured);
+  state.sessions = agent.kind === 'notes'
+    ? A.buildNoteSessions(agent, state.noteDest, state.lists)
+    : A.buildSessions(agent, state.chats, state.configured);
   var saved = localStorage.getItem(sessionKey(agent));
   var index = 0;
   if (saved) {
@@ -165,8 +178,12 @@ function unsubscribe(sub) {
 function unsubscribeAll() {
   unsubscribe(state.chatsSub);
   unsubscribe(state.configuredSub);
+  unsubscribe(state.destSub);
+  unsubscribe(state.listsSub);
   state.chatsSub = null;
   state.configuredSub = null;
+  state.destSub = null;
+  state.listsSub = null;
 }
 
 /** (Re)subscribes to agent/chats; a fresh subscription reads the list afresh. */
@@ -189,8 +206,64 @@ function subscribeChats(agent) {
   });
 }
 
+/** (Re)subscribes to a notes app's task lists. */
+function subscribeLists(app) {
+  unsubscribe(state.listsSub);
+  state.listsSub = Pebble.subscribeToSource({
+    category: 'reminders',
+    item: 'list',
+    plugin: app.uuid,
+    properties: ['name'],
+    limit: 40,
+    onData: function (envelope) {
+      if (!isActive(app)) return;
+      state.lists = A.parseLists(envelope);
+      rebuildSessions();
+      pushState();
+    },
+    onError: function (err) { log(app.name + ' reminders/list: ' + (err && err.code)); },
+  });
+}
+
+function subscribeNotes(app) {
+  if (app.hasLists) subscribeLists(app);
+  if (app.hasDestination) {
+    state.destSub = Pebble.subscribeToSource({
+      category: 'notes',
+      item: 'destination',
+      plugin: app.uuid,
+      properties: ['name', 'path'],
+      onData: function (envelope) {
+        if (!isActive(app)) return;
+        state.noteDest = A.parseDestination(envelope);
+        rebuildSessions();
+        pushState();
+      },
+      onError: function (err) { log(app.name + ' notes/destination: ' + (err && err.code)); },
+    });
+  }
+  if (app.configuredCategory) {
+    state.configuredSub = Pebble.subscribeToSource({
+      category: app.configuredCategory,
+      item: 'configured',
+      plugin: app.uuid,
+      properties: ['name', 'configured'],
+      onData: function (envelope) {
+        if (!isActive(app)) return;
+        state.configured = A.parseConfigured(envelope);
+        pushState();
+      },
+      onError: function (err) { log(app.name + ' ' + app.configuredCategory + '/configured: ' + (err && err.code)); },
+    });
+  }
+}
+
 function subscribe(agent) {
   unsubscribeAll();
+  if (agent.kind === 'notes') {
+    subscribeNotes(agent);
+    return;
+  }
   if (agent.hasChats) subscribeChats(agent);
   if (agent.hasConfigured) {
     state.configuredSub = Pebble.subscribeToSource({
@@ -245,6 +318,8 @@ function startFollowing(createdId) {
 function activate(agent) {
   state.active = agent;
   state.chats = [];
+  state.noteDest = null;
+  state.lists = [];
   state.configured = { configured: null, name: '' };
   state.follow = null;
   state.pollToken++;
@@ -288,7 +363,7 @@ function refreshAgents(refetchChats) {
   }
   state.supported = true;
   log(describePlugins(plugins));
-  state.agents = A.findAgents(plugins);
+  state.agents = A.findTargets(plugins);
   var wanted = (state.active && state.active.uuid) || localStorage.getItem('agent');
   var next = state.agents.filter(function (a) { return a.uuid === wanted; })[0] || state.agents[0] || null;
   if (!next || !state.active || next.uuid !== state.active.uuid) {
@@ -299,8 +374,9 @@ function refreshAgents(refetchChats) {
     rebuildSessions();
     // Opening settings asks for chats started since (a new Remote Control session, say).
     if (refetchChats && next.hasChats) subscribeChats(next);
+    if (refetchChats && next.hasLists) subscribeLists(next);
   }
-  log(state.agents.length + ' agent plugin(s); active: ' + (state.active ? state.active.name : 'none'));
+  log(state.agents.length + ' agent/notes plugin(s); active: ' + (state.active ? state.active.name : 'none'));
   pushState();
 }
 
@@ -351,10 +427,39 @@ function pollForReply(agent, session, baseline, token) {
   next();
 }
 
+/**
+ * Saves dictation to a notes app. Like agent sends, never retried: a timeout
+ * may still have saved the note.
+ */
+function saveNote(app, message) {
+  var session = currentSession();
+  if (!session.action) {
+    deliver(DELIVERY.FAILED, 'Nowhere to save in ' + app.name + '.');
+    return;
+  }
+  var isNote = session.action === A.NOTE_ACTION;
+  ++state.pollToken;
+  deliver(DELIVERY.SENDING, 'Saving to ' + app.name + '...');
+  invoke(app, session.action, A.noteArgs(app, session, message)).then(function (result) {
+    log(session.action + ' ' + app.name + ': ' + (result.ok ? 'ok' : result.code));
+    if (!result.ok) {
+      deliver(DELIVERY.FAILED, A.errorText(app.name, result));
+      return;
+    }
+    // The plugins' receipts say exactly what happened ("Added to the end of ...").
+    var receipt = result.text ? String(result.text) : (isNote ? 'Saved to ' : 'Task added to ') + app.name;
+    deliver(DELIVERY.SENT, receipt);
+  });
+}
+
 function send(message, waitForReply) {
   var agent = state.active;
   if (!agent) {
     deliver(DELIVERY.FAILED, statusText() || 'No agent plugin.');
+    return;
+  }
+  if (agent.kind === 'notes') {
+    saveNote(agent, message);
     return;
   }
   var session = currentSession();

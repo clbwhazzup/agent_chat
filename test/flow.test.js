@@ -281,3 +281,102 @@ test('Universal AI: a new chat is followed by the id the plugin returned', async
                                     ['u_new', 'Conversation u_new']]));
   assert.strictEqual(h.store['session:' + UNIVERSAL.uuid], 'u_new');
 });
+
+// ---------------------------------------------------------------- notes plugins
+// Trimmed from the real manifests in coredevices/pebble-apps.
+var NOTE = { name: 'create_note', parameters: { properties: { instanceId: {}, text: {} }, required: ['text'] } };
+var REMINDER = {
+  name: 'create_reminder',
+  parameters: { properties: { title: {}, due_iso: {}, timezone: {}, notify_before_ms: {}, instanceId: {} }, required: ['title'] },
+};
+var KEEP = {
+  uuid: 'a7c6e4b2-874a-4f08-9d7f-0a98e53c6b41', name: 'Google Tasks & Keep',
+  sources: [{ category: 'notes', items: ['destination'] }, { category: 'reminders', items: ['list'] },
+            { category: 'notes', items: ['configured'] }, { category: 'reminders', items: ['configured'] }],
+  actions: [NOTE, REMINDER],
+};
+var APPLE = {
+  uuid: '04a1a397-7447-4d81-a378-3508ca0de95c', name: 'Apple Notes',
+  sources: [{ category: 'notes', items: ['destination'] }, { category: 'notes', items: ['configured'] }],
+  actions: [NOTE],
+};
+var OBSIDIAN = {
+  uuid: '8ee7164e-0afd-4a79-9a8a-d0bcf35570d8', name: 'Obsidian/Markdown Notes',
+  sources: [{ category: 'notes', items: ['destination'] }, { category: 'notes', items: ['configured'] },
+            { category: 'reminders', items: ['list'] }, { category: 'reminders', items: ['configured'] }],
+  actions: [NOTE, REMINDER],
+};
+
+function feedNotes(h, plugin, category, item, envelope) {
+  h.subs.filter(function (s) {
+    return s.active && s.opts.plugin === plugin.uuid && s.opts.category === category && s.opts.item === item;
+  }).forEach(function (s) { s.opts.onData(envelope); });
+}
+
+function lists(list) {
+  return { instances: list.map(function (l) {
+    return { instanceId: l[0], properties: { name: { shortText: { text: l[1] } } } };
+  }) };
+}
+
+test('notes apps are listed after agents and flagged for the watch', function () {
+  var h = harness([OBSIDIAN, CLAUDE, KEEP, APPLE], function () {});
+  h.listeners.ready();
+  assert.strictEqual(h.last('AGENTS'), 'Claude\nApple Notes\nGoogle Tasks & Keep\nObsidian/Markdown Notes');
+  h.watch({ CMD: 3, ARG: 1 });  // Apple Notes
+  assert.strictEqual(h.last('CAPS'), 4, 'notes, one place to save, nothing to read');
+  assert.strictEqual(h.last('SESSIONS'), 'Note');
+  assert.ok(h.last('ACCENT') > 0);
+});
+
+test('Google Tasks & Keep: a Keep note, then a task in each list', async function () {
+  var h = harness([KEEP], function (req) {
+    return req.action === 'create_note'
+      ? { ok: true, text: 'Saved to Google Keep: “buy milk”' }
+      : { ok: true, text: 'Created “call mum” in Google Tasks.' };
+  });
+  h.listeners.ready();
+  assert.strictEqual(h.last('SESSIONS'), 'Note\nTask', 'default list until lists arrive');
+  assert.strictEqual(h.last('CAPS'), 5);
+  feedNotes(h, KEEP, 'reminders', 'list', lists([['L1', 'My Tasks'], ['L2', 'Shopping']]));
+  assert.strictEqual(h.last('SESSIONS'), 'Note\nTask: My Tasks\nTask: Shopping');
+
+  h.watch({ CMD: 2, ARG: 1, TEXT: 'buy milk' });
+  await flush();
+  assert.deepStrictEqual(h.calls[0], { plugin: KEEP.uuid, action: 'create_note', args: { text: 'buy milk' } });
+  assert.strictEqual(h.last('DELIVERY'), 2);
+  assert.strictEqual(h.last('DELIVERY_TEXT'), 'Saved to Google Keep: “buy milk”');
+
+  h.watch({ CMD: 4, ARG: 2 });
+  assert.strictEqual(h.store['session:' + KEEP.uuid], 'list:L2');
+  h.watch({ CMD: 2, ARG: 1, TEXT: 'call mum' });
+  await flush();
+  assert.deepStrictEqual(h.calls[1].args, { title: 'call mum', instanceId: 'L2' });
+  assert.strictEqual(h.calls.length, 2, 'no reads or polling for notes');
+  assert.strictEqual(h.last('REPLY'), undefined);
+});
+
+test('Obsidian: names the note it appends to, and its default task file', function () {
+  var h = harness([OBSIDIAN], function () {});
+  h.listeners.ready();
+  feedNotes(h, OBSIDIAN, 'notes', 'destination', { instances: [{ properties: {
+    name: { shortText: { text: 'Obsidian/Markdown Notes' } }, path: { longText: { text: 'Daily/Inbox.md' } } } }] });
+  feedNotes(h, OBSIDIAN, 'reminders', 'list', lists([['default', 'Obsidian/Markdown Notes'], ['list:Work', 'Work']]));
+  assert.strictEqual(h.last('SESSIONS'), 'Add to Inbox\nTask\nTask: Work');
+
+  feedNotes(h, OBSIDIAN, 'notes', 'destination', { instances: [{ properties: {
+    path: { longText: { text: 'Notes' } } } }] });
+  assert.match(h.last('SESSIONS'), /^New note\n/);
+});
+
+test('notes app not signed in shows a status line; failures are not retried', async function () {
+  var h = harness([APPLE], function () { return { ok: false, code: 'AUTH_REQUIRED', message: 'Sign in.' }; });
+  h.listeners.ready();
+  feedNotes(h, APPLE, 'notes', 'configured', configured(false, 'Apple Notes'));
+  assert.match(h.last('STATUS'), /Set up Apple Notes/);
+  h.watch({ CMD: 2, ARG: 0, TEXT: 'idea' });
+  await flush();
+  assert.strictEqual(h.calls.length, 1);
+  assert.strictEqual(h.last('DELIVERY'), 3);
+  assert.match(h.last('DELIVERY_TEXT'), /Set up Apple Notes/);
+});

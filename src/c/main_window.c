@@ -92,7 +92,7 @@ static void prv_draw_mic(GContext *ctx, GPoint c, int r, bool active, GColor acc
 
 static const char *prv_idle_hint(void) {
   if (g_state.agent_count == 0 && g_state.state_known) {
-    return "No agent";
+    return "No plugins";
   }
   bool touch = app_touch_active();
   return touch ? "Tap to talk" : "Select to talk";
@@ -131,13 +131,30 @@ static void prv_draw(Layer *layer, GContext *ctx) {
   const int header_h = title_h + (round ? b.size.h / 12 : 2);
   graphics_context_set_fill_color(ctx, accent);
   graphics_fill_rect(ctx, GRect(0, 0, b.size.w, header_h), 0, GCornerNone);
-  const char *agent = "Agent Chat";
+  const char *agent = "Dictation Station";
   if (g_state.agent_active >= 0 && g_state.agent_active < g_state.agent_count) {
     agent = g_state.agent_names[g_state.agent_active];
   }
   graphics_context_set_text_color(ctx, on_accent);
-  graphics_draw_text(ctx, agent, title_font,
-                     GRect(inset, header_h - title_h - 2, b.size.w - inset * 2, title_h),
+  // On round screens the header is a chord of the circle, narrower than its
+  // box; long names ("Google Tasks & Keep") drop to the body font to fit it.
+  GFont header_font = title_font;
+  int header_inset = inset;
+  if (round) {
+    const int chord_w = b.size.w - (b.size.w / 5) * 2;
+    GSize need = graphics_text_layout_get_content_size(agent, title_font,
+                                                       GRect(0, 0, b.size.w, title_h),
+                                                       GTextOverflowModeTrailingEllipsis,
+                                                       GTextAlignmentCenter);
+    if (need.w > chord_w) {
+      header_font = body_bold;
+      header_inset = b.size.w / 5;  // ellipsize within the chord, not the box
+    }
+  }
+  const int header_text_h = header_font == title_font ? title_h : line_h + 2;
+  graphics_draw_text(ctx, agent, header_font,
+                     GRect(header_inset, header_h - header_text_h - 2, b.size.w - header_inset * 2,
+                           header_text_h),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
 
   int y = header_h + 2;
@@ -191,6 +208,8 @@ static void prv_draw(Layer *layer, GContext *ctx) {
     } else if (g_state.delivery == DELIVERY_FAILED) {
       status_lines = 2;
       status_color = PBL_IF_COLOR_ELSE(GColorDarkCandyAppleRed, fg);
+    } else if (g_state.delivery == DELIVERY_SENT && (g_state.caps & CAP_NOTES)) {
+      status_lines = 2;  // notes plugins' receipts quote what was saved
     }
   }
   const int status_h = status ? prv_text_height(status, status_font, text_w,

@@ -8,8 +8,21 @@
 //   source  agent/configured  { configured, name }: would a send with no chat_id work
 // A plugin that can also return the agent's answer exposes a read action next to
 // send_to_agent (Grok Bot's `read_grok_bot`); those get two-way messaging.
+//
+// Notes and task plugins (Google Tasks & Keep, Apple Notes, Obsidian/Markdown
+// Notes, Notion, Todoist...) share a second contract:
+//   action  create_note({ text, instanceId? })          -> { text: receipt }
+//   action  create_reminder({ title, instanceId?, ... }) -> { text: receipt }
+//   source  notes/destination   where create_note writes (Obsidian: a path)
+//   source  reminders/list      one instance per task list; instanceId picks it
+//   source  notes/configured, reminders/configured  { configured, name }
+// Whether a note is new or appended to an existing one is the plugin's own
+// setting (Apple Notes, Obsidian); the action is the same either way.
 
 var SEND_ACTION = 'send_to_agent';
+var NOTE_ACTION = 'create_note';
+var REMINDER_ACTION = 'create_reminder';
+var MAX_TARGETS = 12;  // MAX_AGENTS on the watch
 var NAME_MAX = 30;
 var STATUS_MAX = 118;
 var REPLY_MAX = 1000;
@@ -24,6 +37,10 @@ var KNOWN = {
   // and returns the whole answer from send_to_agent instead of a receipt.
   // "new" starts a conversation; agent/chats lists a "default" entry.
   '2c5edc42-b096-4f76-b284-1f27907e6501': { newChat: 'new', inlineReplies: true },
+  // Notes plugins (Core Devices).
+  'a7c6e4b2-874a-4f08-9d7f-0a98e53c6b41': { accent: '#FFAA00' },  // Google Tasks & Keep
+  '04a1a397-7447-4d81-a378-3508ca0de95c': { accent: '#FFAA00' },  // Apple Notes
+  '8ee7164e-0afd-4a79-9a8a-d0bcf35570d8': { accent: '#AA55FF' },  // Obsidian/Markdown Notes
 };
 
 // agent/chats instanceIds that mean "the default conversation", which the
@@ -45,10 +62,15 @@ function sourcesOf(plugin) {
   return (plugin && plugin.sources) || [];
 }
 
-function servesItem(plugin, item) {
+function servesItem(plugin, item, category) {
+  category = category || 'agent';
   return sourcesOf(plugin).some(function (source) {
-    return source.category === 'agent' && (source.items || []).indexOf(item) !== -1;
+    return source.category === category && (source.items || []).indexOf(item) !== -1;
   });
+}
+
+function actionNamed(plugin, name) {
+  return actionsOf(plugin).filter(function (action) { return action && action.name === name; })[0] || null;
 }
 
 /** A read action we know how to call: only optional chat_id / limit arguments. */
@@ -86,6 +108,7 @@ function findAgents(plugins) {
   }).map(function (plugin) {
     var known = KNOWN[String(plugin.uuid).toLowerCase()] || {};
     return {
+      kind: 'agent',
       uuid: plugin.uuid,
       name: cleanName(plugin.name || 'Agent'),
       hasChats: servesItem(plugin, 'chats'),
@@ -98,6 +121,48 @@ function findAgents(plugins) {
   }).sort(function (a, b) {
     return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
   });
+}
+
+/**
+ * Installed notes and task plugins: anything with create_note or
+ * create_reminder that isn't already an agent. Sorted by name.
+ */
+function findNoteApps(plugins) {
+  return (plugins || []).filter(function (plugin) {
+    return !actionNamed(plugin, SEND_ACTION) &&
+      !!(actionNamed(plugin, NOTE_ACTION) || actionNamed(plugin, REMINDER_ACTION));
+  }).map(function (plugin) {
+    var known = KNOWN[String(plugin.uuid).toLowerCase()] || {};
+    var noteAction = actionNamed(plugin, NOTE_ACTION);
+    var reminderAction = actionNamed(plugin, REMINDER_ACTION);
+    // The configured source that matches what the plugin mainly does.
+    var configuredCategory = null;
+    if (noteAction && servesItem(plugin, 'configured', 'notes')) configuredCategory = 'notes';
+    else if (reminderAction && servesItem(plugin, 'configured', 'reminders')) configuredCategory = 'reminders';
+    return {
+      kind: 'notes',
+      uuid: plugin.uuid,
+      name: cleanName(plugin.name || 'Notes'),
+      noteAction: noteAction,
+      reminderAction: reminderAction,
+      hasDestination: !!noteAction && servesItem(plugin, 'destination', 'notes'),
+      hasLists: !!reminderAction && servesItem(plugin, 'list', 'reminders'),
+      configuredCategory: configuredCategory,
+      hasChats: false,
+      hasConfigured: !!configuredCategory,
+      readAction: null,
+      accent: accentByte(known.accent),
+      newChat: null,
+      inlineReplies: false,
+    };
+  }).sort(function (a, b) {
+    return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+  });
+}
+
+/** Everything dictation can go to: agents first, then notes apps. */
+function findTargets(plugins) {
+  return findAgents(plugins).concat(findNoteApps(plugins)).slice(0, MAX_TARGETS);
 }
 
 function textOf(property) {
@@ -122,6 +187,21 @@ function parseChats(envelope) {
   return ((envelope && envelope.instances) || []).map(function (instance) {
     var p = instance.properties || {};
     return { id: String(instance.instanceId), name: cleanName(textOf(p.name) || textOf(p.title) || 'Chat') };
+  });
+}
+
+/** notes/destination envelope -> { name, path }. */
+function parseDestination(envelope) {
+  var instance = envelope && envelope.instances && envelope.instances[0];
+  var p = (instance && instance.properties) || {};
+  return { name: textOf(p.name), path: textOf(p.path) };
+}
+
+/** reminders/list instances -> [{ id, name }]. */
+function parseLists(envelope) {
+  return ((envelope && envelope.instances) || []).map(function (instance) {
+    var p = instance.properties || {};
+    return { id: String(instance.instanceId), name: cleanName(textOf(p.name) || 'List') };
   });
 }
 
@@ -161,6 +241,57 @@ function buildSessions(agent, chats, configured, max) {
     sessions.push({ id: chat.id, name: chat.name });
   });
   return sessions.slice(0, max || 24);
+}
+
+/**
+ * What up/down walks through for a notes app: one entry per place dictation
+ * can be saved. A note first (named after the note it is added to, when the
+ * plugin says so), then a task in each list.
+ *
+ * Each session carries the action to call and the instanceId to pass.
+ */
+function buildNoteSessions(app, destination, lists, max) {
+  var sessions = [];
+  if (!app) return sessions;
+  if (app.noteAction) {
+    // Obsidian reports the selected note's path when it appends to one, and the
+    // folder when it creates new notes. Other plugins don't say.
+    var path = (destination && destination.path) || '';
+    var name = 'Note';
+    if (/\.md$/i.test(path)) {
+      name = cleanName('Add to ' + path.split('/').pop().replace(/\.md$/i, ''));
+    } else if (path) {
+      name = 'New note';
+    }
+    sessions.push({ id: 'note', name: name, action: NOTE_ACTION });
+  }
+  if (app.reminderAction) {
+    lists = lists || [];
+    if (!lists.length) {
+      // No lists known (yet): the plugin's default list.
+      sessions.push({ id: 'task', name: 'Task', action: REMINDER_ACTION });
+    }
+    lists.forEach(function (list) {
+      // A list named after the plugin is its default list.
+      var plain = list.name.toLowerCase() === app.name.toLowerCase();
+      sessions.push({
+        id: 'list:' + list.id,
+        name: plain ? 'Task' : cleanName('Task: ' + list.name),
+        action: REMINDER_ACTION,
+        instanceId: list.id,
+      });
+    });
+  }
+  return sessions.slice(0, max || 24);
+}
+
+/** Arguments for saving dictation to a notes session. */
+function noteArgs(app, session, message) {
+  var isNote = session.action === NOTE_ACTION;
+  var action = isNote ? app.noteAction : app.reminderAction;
+  var args = isNote ? { text: message } : { title: message };
+  if (session.instanceId) args.instanceId = session.instanceId;
+  return argsFor(action, args);
 }
 
 /** Does sending to this session start a new conversation each time? */
@@ -208,7 +339,7 @@ function errorText(agentName, result) {
       text = 'Set up ' + agentName + ': open its settings in the Pebble app.';
       break;
     case 'PERMISSION_DENIED':
-      text = 'Allow Agent Chat to use ' + agentName + ' in the Pebble app, then try again.';
+      text = 'Allow Dictation Station to use ' + agentName + ' in the Pebble app, then try again.';
       break;
     case 'RATE_LIMITED':
       text = agentName + ' is rate limiting. Try again later.';
@@ -259,6 +390,14 @@ function isNewReply(baseline, text) {
 
 module.exports = {
   SEND_ACTION: SEND_ACTION,
+  NOTE_ACTION: NOTE_ACTION,
+  REMINDER_ACTION: REMINDER_ACTION,
+  findNoteApps: findNoteApps,
+  findTargets: findTargets,
+  parseDestination: parseDestination,
+  parseLists: parseLists,
+  buildNoteSessions: buildNoteSessions,
+  noteArgs: noteArgs,
   STATUS_MAX: STATUS_MAX,
   REPLY_MAX: REPLY_MAX,
   accentByte: accentByte,

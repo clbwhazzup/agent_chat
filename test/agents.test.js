@@ -137,3 +137,21 @@ test('buildSessions keeps different chats that share a title', function () {
   var sessions = A.buildSessions(agent, chats, { configured: true, name: 'Work' });
   assert.deepStrictEqual(sessions.map(function (s) { return s.id; }), [null, 'new', 'chat:1', 'chat:2']);
 });
+
+test('findNoteApps: notes and task plugins, never agents', function () {
+  var note = { name: 'create_note', parameters: { properties: { instanceId: {}, text: {} } } };
+  var task = { name: 'create_reminder', parameters: { properties: { instanceId: {}, title: {}, due_iso: {} } } };
+  var apps = A.findNoteApps([
+    claude,
+    { uuid: 'n', name: 'Notion', actions: [note], sources: [{ category: 'notes', items: ['destination'] }] },
+    { uuid: 't', name: 'Todoist', actions: [task], sources: [{ category: 'reminders', items: ['list', 'configured'] }] },
+    weather,
+  ]);
+  assert.deepStrictEqual(apps.map(function (a) { return a.name; }), ['Notion', 'Todoist']);
+  assert.strictEqual(apps[0].hasDestination, true);
+  assert.strictEqual(apps[0].configuredCategory, null);
+  assert.strictEqual(apps[1].configuredCategory, 'reminders');
+  assert.deepStrictEqual(A.buildNoteSessions(apps[1], null, []).map(function (s) { return s.name; }), ['Task']);
+  var session = A.buildNoteSessions(apps[1], null, [{ id: 'p1', name: 'Inbox' }])[0];
+  assert.deepStrictEqual(A.noteArgs(apps[1], session, 'pay rent'), { title: 'pay rent', instanceId: 'p1' });
+});

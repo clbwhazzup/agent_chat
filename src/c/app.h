@@ -2,7 +2,7 @@
 #include <pebble.h>
 
 // ---------------------------------------------------------------------------
-// Shared state for Agent Chat.
+// Shared state for Dictation Station.
 //
 // The phone (src/pkjs) is the source of truth for which agent plugin is active
 // and which session is selected; the watch mirrors it here and caches the bits
@@ -13,7 +13,7 @@
 // nothing to run. package.json leaves those platforms (aplite) out; this stops
 // one being added back by accident.
 #ifndef PBL_MICROPHONE
-#error "Agent Chat needs a microphone; remove this platform from targetPlatforms."
+#error "Dictation Station needs a microphone; remove this platform from targetPlatforms."
 #endif
 
 // Watches with a touchscreen (the SDK defines PBL_TOUCH for them). Touch code
@@ -25,7 +25,7 @@
 #define HAS_TOUCH 0
 #endif
 
-#define MAX_AGENTS    8
+#define MAX_AGENTS    12  // agent and notes plugins together
 #define MAX_SESSIONS  24
 #define NAME_LEN      32
 #define STATUS_LEN    120
@@ -36,6 +36,7 @@
 enum {
   CAP_SESSIONS = 1 << 0,  // plugin serves agent/chats: up/down switch sessions
   CAP_READ     = 1 << 1,  // plugin has a read_* action: replies come back
+  CAP_NOTES    = 1 << 2,  // a notes/tasks plugin: sessions are where to save
 };
 
 // Watch -> phone commands (MESSAGE_KEY_CMD).

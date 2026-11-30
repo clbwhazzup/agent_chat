@@ -2,7 +2,7 @@
   "name": "agent_chat",
   "author": "clbwhazzup",
   "version": "1.0",
-  "description": "Talk to Claude, ChatGPT and other AI agent plugins from your Pebble.",
+  "description": "Say it once, send it anywhere: dictate to Claude, ChatGPT and other AI agents, or straight into your notes and task lists.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/clbwhazzup/agent_chat.git"
@@ -18,7 +18,7 @@
     "test": "node --test test/*.test.js"
   },
   "pebble": {
-    "displayName": "Agent Chat",
+    "displayName": "Dictation Station",
     "uuid": "72e92908-4571-4096-9527-bace0ae4993a",
     "sdkVersion": "3",
     "enableMultiJS": true,
@@ -62,6 +62,24 @@
         "name": "InvokeAction",
         "plugin": "2c5edc42-b096-4f76-b284-1f27907e6501",
         "reason": "To send what you say to Universal AI and show its answers",
+        "required": false
+      },
+      {
+        "name": "InvokeAction",
+        "plugin": "a7c6e4b2-874a-4f08-9d7f-0a98e53c6b41",
+        "reason": "To save what you say as Google Keep notes and Google Tasks",
+        "required": false
+      },
+      {
+        "name": "InvokeAction",
+        "plugin": "04a1a397-7447-4d81-a378-3508ca0de95c",
+        "reason": "To save what you say in Apple Notes",
+        "required": false
+      },
+      {
+        "name": "InvokeAction",
+        "plugin": "8ee7164e-0afd-4a79-9a8a-d0bcf35570d8",
+        "reason": "To save what you say as Markdown notes and tasks",
         "required": false
       }
     ],

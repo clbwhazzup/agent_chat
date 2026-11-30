@@ -157,7 +157,7 @@ static void prv_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, voi
       title = "Continue Chatting";
       break;
     case ROW_AGENT:
-      title = "Agent";
+      title = "Send to";
       if (g_state.agent_active >= 0 && g_state.agent_active < g_state.agent_count) {
         subtitle = g_state.agent_names[g_state.agent_active];
       } else {
@@ -165,7 +165,7 @@ static void prv_draw_row(GContext *ctx, const Layer *cell, MenuIndex *index, voi
       }
       break;
     case ROW_SESSION:
-      title = "Session";
+      title = (g_state.caps & CAP_NOTES) ? "Save as" : "Session";
       subtitle = g_state.session_names[g_state.session_active];
       break;
     case ROW_LAST_REPLY:
