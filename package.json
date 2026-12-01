@@ -1,7 +1,7 @@
 {
   "name": "agent_chat",
   "author": "clbwhazzup",
-  "version": "1.0",
+  "version": "1.1",
   "description": "Say it once, send it anywhere: dictate to Claude, ChatGPT and other AI agents, or straight into your notes and task lists.",
   "repository": {
     "type": "git",
